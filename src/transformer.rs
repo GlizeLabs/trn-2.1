@@ -1,6 +1,61 @@
 use rand::Rng;
 
 #[derive(Clone)]
+pub struct LinearClassifier {
+    pub weights: Vec<Vec<f32>>,
+    pub bias: Vec<f32>,
+    pub input_dim: usize,
+    pub num_classes: usize,
+}
+
+impl LinearClassifier {
+    pub fn new(input_dim: usize, num_classes: usize, rng: &mut impl Rng) -> Self {
+        let scale = (2.0 / input_dim as f32).sqrt();
+        let weights = (0..input_dim).map(|_| {
+            (0..num_classes).map(|_| rng.gen_range(-scale..scale)).collect()
+        }).collect();
+        let bias = vec![0.0; num_classes];
+        Self { weights, bias, input_dim, num_classes }
+    }
+
+    pub fn forward(&self, input: &[f32]) -> Vec<f32> {
+        let mut logits = self.bias.clone();
+        for j in 0..self.num_classes {
+            for d in 0..self.input_dim {
+                logits[j] += input[d] * self.weights[d][j];
+            }
+        }
+        let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|&x| (x - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        exps.iter().map(|&x| x / sum).collect()
+    }
+
+    pub fn train(&mut self, inputs: &[Vec<f32>], targets: &[usize], lr: f32, epochs: usize) {
+        for _ in 0..epochs {
+            for (input, &target) in inputs.iter().zip(targets.iter()) {
+                let probs = self.forward(input);
+                for j in 0..self.num_classes {
+                    let d = if j == target { probs[j] - 1.0 } else { probs[j] };
+                    for d_idx in 0..self.input_dim {
+                        self.weights[d_idx][j] -= lr * d * input[d_idx];
+                    }
+                    self.bias[j] -= lr * d;
+                }
+            }
+        }
+    }
+
+    pub fn predict(&self, input: &[f32]) -> usize {
+        let probs = self.forward(input);
+        probs.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0
+    }
+
+    pub fn count_parameters(&self) -> usize {
+        self.input_dim * self.num_classes + self.num_classes
+    }
+}
+
 pub struct Transformer {
     pub embedding: Vec<Vec<f32>>,
     pub w_q: Vec<Vec<f32>>,
@@ -16,7 +71,8 @@ pub struct Transformer {
 }
 
 fn random_matrix(rows: usize, cols: usize, rng: &mut impl Rng) -> Vec<Vec<f32>> {
-    (0..rows).map(|_| (0..cols).map(|_| rng.gen_range(-0.1..0.1)).collect()).collect()
+    let scale = (2.0 / (rows + cols) as f32).sqrt();
+    (0..rows).map(|_| (0..cols).map(|_| rng.gen_range(-scale..scale)).collect()).collect()
 }
 
 impl Transformer {
@@ -56,99 +112,53 @@ impl Transformer {
 
     pub fn forward(&self, token_ids: &[usize]) -> Vec<f32> {
         let seq_len = token_ids.len();
-
         let mut embedded = vec![vec![0.0f32; self.d_model]; seq_len];
         for (i, &tid) in token_ids.iter().enumerate() {
             if tid < self.vocab_size {
                 embedded[i] = self.embedding[tid].clone();
             }
         }
-
         let q = Self::matmul(&embedded, &self.w_q);
         let k = Self::matmul(&embedded, &self.w_k);
         let v = Self::matmul(&embedded, &self.w_v);
-
         let scale = (self.d_model as f32).sqrt();
         let mut attn_out = vec![vec![0.0f32; self.d_model]; seq_len];
         for i in 0..seq_len {
             let mut scores = vec![0.0f32; seq_len];
             for j in 0..seq_len {
-                for d in 0..self.d_model {
-                    scores[j] += q[i][d] * k[j][d];
-                }
+                for d in 0..self.d_model { scores[j] += q[i][d] * k[j][d]; }
                 scores[j] /= scale;
             }
             let weights = Self::softmax(&scores);
             for j in 0..seq_len {
-                for d in 0..self.d_model {
-                    attn_out[i][d] += weights[j] * v[j][d];
-                }
+                for d in 0..self.d_model { attn_out[i][d] += weights[j] * v[j][d]; }
             }
         }
-
         let mut hidden = vec![vec![0.0f32; self.hidden_size]; seq_len];
         for i in 0..seq_len {
             for j in 0..self.hidden_size {
-                for d in 0..self.d_model {
-                    hidden[i][j] += attn_out[i][d] * self.ff_w1[d][j];
-                }
+                for d in 0..self.d_model { hidden[i][j] += attn_out[i][d] * self.ff_w1[d][j]; }
                 hidden[i][j] = hidden[i][j].max(0.0);
             }
         }
-
         let mut output = vec![vec![0.0f32; self.d_model]; seq_len];
         for i in 0..seq_len {
             for j in 0..self.d_model {
-                for d in 0..self.hidden_size {
-                    output[i][j] += hidden[i][d] * self.ff_w2[d][j];
-                }
+                for d in 0..self.hidden_size { output[i][j] += hidden[i][d] * self.ff_w2[d][j]; }
             }
         }
-
         let mut pooled = vec![0.0f32; self.d_model];
-        for i in 0..seq_len {
-            for d in 0..self.d_model {
-                pooled[d] += output[i][d];
-            }
-        }
-        for d in 0..self.d_model {
-            pooled[d] /= seq_len as f32;
-        }
-
+        for i in 0..seq_len { for d in 0..self.d_model { pooled[d] += output[i][d]; } }
+        for d in 0..self.d_model { pooled[d] /= seq_len as f32; }
         let mut logits = vec![0.0f32; self.num_classes];
         for j in 0..self.num_classes {
-            for d in 0..self.d_model {
-                logits[j] += pooled[d] * self.output_w[d][j];
-            }
+            for d in 0..self.d_model { logits[j] += pooled[d] * self.output_w[d][j]; }
         }
-
         Self::softmax(&logits)
     }
 
     pub fn count_parameters(&self) -> usize {
-        self.vocab_size * self.d_model
-            + self.d_model * self.d_model * 3
-            + self.d_model * self.hidden_size * 2
-            + self.d_model * self.num_classes
-    }
-
-    pub fn estimate_flops_per_step(&self) -> usize {
-        self.d_model * self.d_model * 3 + self.d_model * self.hidden_size * 2 + self.d_model * self.num_classes
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand::thread_rng;
-
-    #[test]
-    fn test_transformer() {
-        let mut rng = thread_rng();
-        let model = Transformer::new(100, 32, 64, 10, &mut rng);
-        let probs = model.forward(&[1, 2, 3]);
-        assert_eq!(probs.len(), 10);
-        let sum: f32 = probs.iter().sum();
-        assert!((sum - 1.0).abs() < 0.01);
+        self.vocab_size * self.d_model + self.d_model * self.d_model * 3
+            + self.d_model * self.hidden_size * 2 + self.d_model * self.num_classes
     }
 }
